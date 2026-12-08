@@ -47,6 +47,7 @@ type ProcessMessageContext = {
 	options: RequestInit
 	signalRepository: SignalRepositoryWithLIDStore
 	getMessage: SocketConfig['getMessage']
+	getMessageSecret?: (key: WAMessageKey, alternateChatJid?: string) => Promise<Uint8Array | undefined>
 	upsertMessage?: (msg: WAMessage, type: MessageUpsertType, extraEventData?: any) => Promise<void>
 	bypassViewOnce?: boolean
 }
@@ -329,6 +330,7 @@ const processMessage = async (
 		logger,
 		options,
 		getMessage,
+		getMessageSecret,
 		upsertMessage,
 		bypassViewOnce
 	}: ProcessMessageContext
@@ -613,8 +615,16 @@ const processMessage = async (
 		const creationMsgKey = encEventResponse.eventCreationMessageKey!
 
 		// we need to fetch the event creation message to get the event enc key
-		const eventMsg = await getMessage(creationMsgKey)
-		if (eventMsg) {
+		const eventMsg = await getMessage?.(creationMsgKey)
+		const alternateChat = creationMsgKey.remoteJid
+			? isLidUser(creationMsgKey.remoteJid)
+				? await signalRepository.lidMapping.getPNForLID(creationMsgKey.remoteJid).catch(() => undefined)
+				: await signalRepository.lidMapping.getLIDForPN(creationMsgKey.remoteJid).catch(() => undefined)
+			: undefined
+		const fallbackSecret =
+			eventMsg?.messageContextInfo?.messageSecret ||
+			(await getMessageSecret?.(creationMsgKey, alternateChat || undefined))
+		if (eventMsg || fallbackSecret) {
 			try {
 				const meIdNormalised = jidNormalizedUser(meId)
 
@@ -629,7 +639,7 @@ const processMessage = async (
 				)
 
 				const responderJid = getKeyAuthor(message.key, meIdNormalised)
-				const eventEncKey = eventMsg?.messageContextInfo?.messageSecret
+				const eventEncKey = fallbackSecret
 
 				if (!eventEncKey) {
 					logger?.warn({ creationMsgKey }, 'event response: missing messageSecret for decryption')
@@ -775,62 +785,60 @@ const processMessage = async (
 	} else if (content?.pollUpdateMessage) {
 		const creationMsgKey = content.pollUpdateMessage.pollCreationMessageKey!
 		// we need to fetch the poll creation message to get the poll enc key
-		// TODO: make standalone, remove getMessage reference
-		// TODO: Remove entirely
-		if (getMessage) {
-			const pollMsg = await getMessage(creationMsgKey)
-			if (pollMsg) {
-				const meIdNormalised = jidNormalizedUser(meId)
-				const pollCreatorJid = getKeyAuthor(creationMsgKey, meIdNormalised)
-				const voterJid = getKeyAuthor(message.key, meIdNormalised)
-				const pollEncKey = pollMsg.messageContextInfo?.messageSecret!
+		const pollMsg = getMessage ? await getMessage(creationMsgKey) : undefined
+		const alternateChat = creationMsgKey.remoteJid
+			? isLidUser(creationMsgKey.remoteJid)
+				? await signalRepository.lidMapping.getPNForLID(creationMsgKey.remoteJid).catch(() => undefined)
+				: await signalRepository.lidMapping.getLIDForPN(creationMsgKey.remoteJid).catch(() => undefined)
+			: undefined
+		const pollEncKey =
+			pollMsg?.messageContextInfo?.messageSecret ||
+			(await getMessageSecret?.(creationMsgKey, alternateChat || undefined))
+		if (pollEncKey) {
+			const meIdNormalised = jidNormalizedUser(meId)
+			const pollCreatorJid = getKeyAuthor(creationMsgKey, meIdNormalised)
+			const voterJid = getKeyAuthor(message.key, meIdNormalised)
 
-				try {
-					const voteMsg = decryptPollVote(
-						content.pollUpdateMessage.vote!,
-						{
-							pollEncKey,
-							pollCreatorJid,
-							pollMsgId: creationMsgKey.id!,
-							voterJid,
+			try {
+				const voteMsg = decryptPollVote(
+					content.pollUpdateMessage.vote!,
+					{
+						pollEncKey,
+						pollCreatorJid,
+						pollMsgId: creationMsgKey.id!,
+						voterJid,
+					}
+				)
+				ev.emit('messages.update', [
+					{
+						key: creationMsgKey,
+						update: {
+							pollUpdates: [
+								{
+									pollUpdateMessageKey: message.key,
+									vote: voteMsg,
+									senderTimestampMs: (content.pollUpdateMessage.senderTimestampMs as any)?.toNumber ? (content.pollUpdateMessage.senderTimestampMs as any).toNumber() : Number(content.pollUpdateMessage.senderTimestampMs),
+								}
+							]
 						}
-					)
-					ev.emit('messages.update', [
-						{
-							key: creationMsgKey,
-							update: {
-								pollUpdates: [
-									{
-										pollUpdateMessageKey: message.key,
-										vote: voteMsg,
-										senderTimestampMs: (content.pollUpdateMessage.senderTimestampMs as any)?.toNumber ? (content.pollUpdateMessage.senderTimestampMs as any).toNumber() : Number(content.pollUpdateMessage.senderTimestampMs),
-									}
-								]
-							}
-						}
-					])
-					ev.emit('polls.vote', {
-						pollId: creationMsgKey.id!,
-						voter: voterJid,
-						vote: voteMsg,
-						timestamp: (content.pollUpdateMessage.senderTimestampMs as any)?.toNumber ? (content.pollUpdateMessage.senderTimestampMs as any).toNumber() : Number(content.pollUpdateMessage.senderTimestampMs)
-					})
-				} catch (err) {
-					logger?.warn(
-						{ err, creationMsgKey },
-						'failed to decrypt poll vote'
-					)
-				}
-			} else {
+					}
+				])
+				ev.emit('polls.vote', {
+					pollId: creationMsgKey.id!,
+					voter: voterJid,
+					vote: voteMsg,
+					timestamp: (content.pollUpdateMessage.senderTimestampMs as any)?.toNumber ? (content.pollUpdateMessage.senderTimestampMs as any).toNumber() : Number(content.pollUpdateMessage.senderTimestampMs)
+				})
+			} catch (err) {
 				logger?.warn(
-					{ creationMsgKey },
-					'poll creation message not found, cannot decrypt update'
+					{ err, creationMsgKey },
+					'failed to decrypt poll vote'
 				)
 			}
 		} else {
 			logger?.warn(
 				{ creationMsgKey },
-				'getMessage not provided, cannot decrypt poll update'
+				'poll creation message or secret not found, cannot decrypt update'
 			)
 		}
 	}

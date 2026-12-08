@@ -1,5 +1,6 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
+import { LRUCache } from 'lru-cache'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_CACHE_TTLS, HISTORY_SYNC_PAUSED_TIMEOUT_MS, PROCESSABLE_HISTORY_TYPES } from '../Defaults'
 import type {
@@ -59,6 +60,7 @@ import {
 	isLidUser,
 	isPnUser,
 	jidDecode,
+	jidEncode,
 	jidNormalizedUser,
 	lidToJid,
 	reduceBinaryNodeToDictionary,
@@ -144,6 +146,56 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		stdTTL: 3 * 60, // 3 minutes
 		useClones: false
 	})
+
+	/**
+	 * Bounded in-memory messageSecret cache (zero disk writes) so polls, events and other
+	 * add-ons still decrypt if the app does not persist or return messageContextInfo in getMessage.
+	 */
+	const messageSecretCache = new LRUCache<string, Uint8Array>({
+		max: 512,
+		ttl: 24 * 60 * 60 * 1000,
+		ttlAutopurge: true
+	})
+
+	const toSecretCacheKey = (chatJid: string | null | undefined, msgId: string | null | undefined) => {
+		if (!chatJid || !msgId) return undefined
+		const decoded = jidDecode(chatJid)
+		if (!decoded) return undefined
+		const plain = isHostedLidUser(chatJid)
+			? jidEncode(decoded.user, 'lid')
+			: isHostedPnUser(chatJid)
+				? jidEncode(decoded.user, 's.whatsapp.net')
+				: jidNormalizedUser(chatJid)
+		return plain ? `${plain}|${msgId}` : undefined
+	}
+
+	const rememberMessageSecret = (key: { remoteJid?: string | null; remoteJidAlt?: string | null; id?: string | null }, message?: proto.IMessage | null) => {
+		if (!message || !key?.id) return
+		const normalized = normalizeMessageContent(message)
+		const secret = message.messageContextInfo?.messageSecret || normalized?.messageContextInfo?.messageSecret
+		if (!secret?.length) return
+		const secretCopy = Uint8Array.from(secret)
+		for (const jid of [key.remoteJid, key.remoteJidAlt]) {
+			const cacheKey = toSecretCacheKey(jid, key.id)
+			if (cacheKey) {
+				messageSecretCache.set(cacheKey, secretCopy)
+			}
+		}
+	}
+
+	const getMessageSecret = async (
+		key: { remoteJid?: string | null; remoteJidAlt?: string | null; id?: string | null },
+		alternateChatJid?: string
+	): Promise<Uint8Array | undefined> => {
+		if (!key?.id) return undefined
+		for (const jid of [key.remoteJid, key.remoteJidAlt, alternateChatJid]) {
+			const cacheKey = toSecretCacheKey(jid, key.id)
+			if (!cacheKey) continue
+			const cached = messageSecretCache.get(cacheKey)
+			if (cached) return cached
+		}
+		return undefined
+	}
 
 	/** helper function to fetch the given app state sync key */
 	const getAppStateSyncKey = async (keyId: string) => {
@@ -885,14 +937,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				lastSeen: attrs.last && attrs.last !== 'deny' ? +attrs.last : undefined,
 				groupOnlineCount: attrs.count ? +attrs.count : undefined
 			}
-		} else if (Array.isArray(content)) {
+		} else if (Array.isArray(content) && content[0]) {
 			const [firstChild] = content
-			let type = firstChild!.tag as WAPresence
+			let type = firstChild.tag as WAPresence
 			if (type === 'paused') {
 				type = 'available'
 			}
 
-			if (firstChild!.attrs?.media === 'audio') {
+			if (firstChild.attrs?.media === 'audio') {
 				type = 'recording'
 			}
 
@@ -1265,6 +1317,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			return
 		}
 
+		rememberMessageSecret(msg.key, msg.message)
+
 		ev.emit('messages.upsert', { messages: [msg], type, ...(extraEventData || {}) })
 
 		if (!!msg.pushName) {
@@ -1387,7 +1441,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				keyStore: authState.keys,
 				logger,
 				options: config.options,
-				getMessage
+				getMessage,
+				getMessageSecret
 			})
 		])
 
@@ -1550,6 +1605,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	return {
 		...sock,
 		serverProps,
+		rememberMessageSecret,
+		getMessageSecret,
 		createCallLink,
 		getBotListV2,
 		messageMutex,

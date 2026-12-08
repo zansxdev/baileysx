@@ -9,6 +9,8 @@ import {
 	INITIAL_PREKEY_COUNT,
 	MIN_PREKEY_COUNT,
 	NOISE_WA_HEADER,
+	OFFLINE_BATCH_DEBOUNCE_MS,
+	OFFLINE_BATCH_SIZE,
 	PROCESSABLE_HISTORY_TYPES,
 	TimeMs,
 	UPLOAD_TIMEOUT
@@ -130,7 +132,8 @@ export const makeSocket = (config: SocketConfig) => {
 		keyPair: ephemeralKeyPair,
 		NOISE_HEADER: NOISE_WA_HEADER,
 		logger,
-		routingInfo: authState?.creds?.routingInfo
+		routingInfo: authState?.creds?.routingInfo,
+		certificateRoot: config.noiseCertificateRoot
 	})
 
 	const ws = new WebSocketClient(url, config)
@@ -244,7 +247,7 @@ export const makeSocket = (config: SocketConfig) => {
 		})
 		const digestNode = getBinaryNodeChild(res, 'digest')
 		if (!digestNode) {
-			await uploadPreKeys()
+			await uploadPreKeys(INITIAL_PREKEY_COUNT)
 			throw new Error('encrypt/get digest returned no digest node')
 		}
 	}
@@ -391,6 +394,11 @@ export const makeSocket = (config: SocketConfig) => {
 	let epoch = 1
 	let keepAliveReq: NodeJS.Timeout
 	let qrTimer: NodeJS.Timeout
+	/** true between the offline_preview and the offline end marker of the current connection */
+	let offlineCatchUpActive = false
+	/** offline stanzas received since the last offline_batch request */
+	let offlineStanzasSinceRequest = 0
+	let offlineBatchTimer: NodeJS.Timeout | undefined
 	let closed = false
 
 	const socketEndHandlers: Array<(error: Error | undefined) => void | Promise<void>> = []
@@ -488,8 +496,13 @@ export const makeSocket = (config: SocketConfig) => {
 	// WAWeb has no time throttle here; the server drives uploads via PreKeyLow notifications.
 	let uploadPreKeysPromise: Promise<void> | null = null
 
-	/** generates and uploads a set of pre-keys to the server */
-	const uploadPreKeys = async (count = MIN_PREKEY_COUNT) => {
+	/**
+	 * Generates and uploads a batch of one-time pre-keys to the server.
+	 * Keys generated earlier but not yet uploaded are reused, so only the
+	 * shortfall up to `count` is generated. Defaults to the WA Web batch
+	 * size (`INITIAL_PREKEY_COUNT`).
+	 */
+	const uploadPreKeys = async (count = INITIAL_PREKEY_COUNT) => {
 		if (uploadPreKeysPromise) {
 			logger.debug('Pre-key upload already in progress, waiting for completion')
 			await uploadPreKeysPromise
@@ -556,16 +569,13 @@ export const makeSocket = (config: SocketConfig) => {
 
 	const uploadPreKeysToServerIfRequired = async () => {
 		try {
-			let count = 0
 			const preKeyCount = await getAvailablePreKeysOnServer()
-			if (preKeyCount === 0) count = INITIAL_PREKEY_COUNT
-			else count = MIN_PREKEY_COUNT
 			const { exists: currentPreKeyExists, currentPreKeyId } = await verifyCurrentPreKeyExists()
 
 			logger.info(`${preKeyCount} pre-keys found on server`)
 			logger.info(`Current prekey ID: ${currentPreKeyId}, exists in storage: ${currentPreKeyExists}`)
 
-			const lowServerCount = preKeyCount <= count
+			const lowServerCount = preKeyCount <= MIN_PREKEY_COUNT
 			const missingCurrentPreKey = !currentPreKeyExists && currentPreKeyId > 0
 
 			const shouldUpload = lowServerCount || missingCurrentPreKey
@@ -576,7 +586,7 @@ export const makeSocket = (config: SocketConfig) => {
 				if (missingCurrentPreKey) reasons.push(`current prekey ${currentPreKeyId} missing from storage`)
 
 				logger.info(`Uploading PreKeys due to: ${reasons.join(', ')}`)
-				await uploadPreKeys(count)
+				await uploadPreKeys(INITIAL_PREKEY_COUNT)
 			} else {
 				logger.info(`PreKey validation passed - Server: ${preKeyCount}, Current prekey ${currentPreKeyId} exists`)
 			}
@@ -586,43 +596,68 @@ export const makeSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const onMessageReceived = async (data: Buffer) => {
-		await noise.decodeFrame(data, frame => {
-			// reset ping timeout
-			lastDateRecv = new Date()
+	const logListenerError = (err: unknown, event: string | symbol) => {
+		logger.error({ err, event: String(event) }, 'error in handling received frame')
+	}
 
-			let anyTriggered = false
+	ws.onListenerError = logListenerError
 
-			anyTriggered = ws.emit('frame', frame)
-			// if it's a binary node
-			if (!(frame instanceof Uint8Array)) {
-				const msgId = frame.attrs.id
+	/**
+	 * Emits one event for a frame. A listener that throws is logged so it cannot
+	 * drop remaining listeners for this frame or crash the process.
+	 */
+	const emitFrameEvent = (event: string, frame: Uint8Array | BinaryNode) => {
+		try {
+			return ws.emit(event, frame)
+		} catch (err) {
+			logListenerError(err, event)
+			return true
+		}
+	}
 
-				if (logger.level === 'trace') {
-					logger.trace({ xml: binaryNodeToString(frame), msg: 'recv xml' })
-				}
+	const handleFrame = (frame: Uint8Array | BinaryNode) => {
+		// reset ping timeout
+		lastDateRecv = new Date()
 
-				/* Check if this is a response to a message we sent */
-				anyTriggered = ws.emit(`${DEF_TAG_PREFIX}${msgId}`, frame) || anyTriggered
-				/* Check if this is a response to a message we are expecting */
-				const l0 = frame.tag
-				const l1 = frame.attrs || {}
-				const l2 = Array.isArray(frame.content) ? frame.content[0]?.tag : ''
+		if (!(frame instanceof Uint8Array)) {
+			noteOfflineStanza(frame)
+		}
 
-				for (const key of Object.keys(l1)) {
-					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]},${l2}`, frame) || anyTriggered
-					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]}`, frame) || anyTriggered
-					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}`, frame) || anyTriggered
-				}
+		let anyTriggered = false
 
-				anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},,${l2}`, frame) || anyTriggered
-				anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0}`, frame) || anyTriggered
+		anyTriggered = emitFrameEvent('frame', frame)
+		// if it's a binary node
+		if (!(frame instanceof Uint8Array)) {
+			const msgId = frame.attrs.id
 
-				if (!anyTriggered && logger.level === 'debug') {
-					logger.debug({ unhandled: true, msgId, fromMe: false, frame }, 'communication recv')
-				}
+			if (logger.level === 'trace') {
+				logger.trace({ xml: binaryNodeToString(frame), msg: 'recv xml' })
 			}
-		})
+
+			/* Check if this is a response to a message we sent */
+			anyTriggered = emitFrameEvent(`${DEF_TAG_PREFIX}${msgId}`, frame) || anyTriggered
+			/* Check if this is a response to a message we are expecting */
+			const l0 = frame.tag
+			const l1 = frame.attrs || {}
+			const l2 = Array.isArray(frame.content) ? frame.content[0]?.tag : ''
+
+			for (const key of Object.keys(l1)) {
+				anyTriggered = emitFrameEvent(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]},${l2}`, frame) || anyTriggered
+				anyTriggered = emitFrameEvent(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]}`, frame) || anyTriggered
+				anyTriggered = emitFrameEvent(`${DEF_CALLBACK_PREFIX}${l0},${key}`, frame) || anyTriggered
+			}
+
+			anyTriggered = emitFrameEvent(`${DEF_CALLBACK_PREFIX}${l0},,${l2}`, frame) || anyTriggered
+			anyTriggered = emitFrameEvent(`${DEF_CALLBACK_PREFIX}${l0}`, frame) || anyTriggered
+
+			if (!anyTriggered && logger.level === 'debug') {
+				logger.debug({ unhandled: true, msgId, fromMe: false, frame }, 'communication recv')
+			}
+		}
+	}
+
+	const onMessageReceived = async (data: Buffer) => {
+		await noise.decodeFrame(data, handleFrame)
 	}
 
 	const end = async (error: Error | undefined) => {
@@ -636,6 +671,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
+		stopOfflineCatchUp()
 
 		ws.removeAllListeners('close')
 		ws.removeAllListeners('open')
@@ -769,26 +805,45 @@ export const makeSocket = (config: SocketConfig) => {
 			throw new Error('Custom pairing code must be exactly 8 chars')
 		}
 
-		authState.creds.pairingCode = pairingCode
-
-		authState.creds.me = {
+		const previous = { me: authState.creds.me, pairingCode: authState.creds.pairingCode }
+		const me = {
 			id: jidEncode(phoneNumber, 's.whatsapp.net'),
 			name: '~'
 		}
+		authState.creds.pairingCode = pairingCode
+		authState.creds.me = me
 		ev.emit('creds.update', authState.creds)
-		await sendNode({
+
+		// companion_hello is an RPC in WA Web (WASmaxMdCompanionHelloRPC): wait for the reply,
+		// so a refused request rejects and provisional creds are rolled back before rethrowing
+		try {
+			await sendCompanionHello(me.id, pairingCode)
+		} catch (error) {
+			if (authState.creds.pairingCode === pairingCode && authState.creds.me === me) {
+				authState.creds.pairingCode = previous.pairingCode
+				authState.creds.me = previous.me
+				ev.emit('creds.update', authState.creds)
+			}
+
+			throw error
+		}
+
+		return pairingCode
+	}
+
+	const sendCompanionHello = async (jid: string, pairingCode: string) =>
+		query({
 			tag: 'iq',
 			attrs: {
 				to: S_WHATSAPP_NET,
 				type: 'set',
-				id: generateMessageTag(),
 				xmlns: 'md'
 			},
 			content: [
 				{
 					tag: 'link_code_companion_reg',
 					attrs: {
-						jid: authState.creds.me.id,
+						jid,
 						stage: 'companion_hello',
 
 						should_show_push_notification: 'true'
@@ -797,7 +852,7 @@ export const makeSocket = (config: SocketConfig) => {
 						{
 							tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
 							attrs: {},
-							content: await generatePairingKey()
+							content: await generatePairingKey(pairingCode)
 						},
 						{
 							tag: 'companion_server_auth_key_pub',
@@ -823,13 +878,11 @@ export const makeSocket = (config: SocketConfig) => {
 				}
 			]
 		})
-		return authState.creds.pairingCode
-	}
 
-	async function generatePairingKey() {
+	async function generatePairingKey(pairingCode: string) {
 		const salt = randomBytes(32)
 		const randomIv = randomBytes(16)
-		const key = await derivePairingCodeKey(authState.creds.pairingCode!, salt)
+		const key = await derivePairingCodeKey(pairingCode, salt)
 		const ciphered = aesEncryptCTR(authState.creds.pairingEphemeralKeyPair.public, key, randomIv)
 		return Buffer.concat([salt, randomIv, ciphered])
 	}
@@ -870,6 +923,8 @@ export const makeSocket = (config: SocketConfig) => {
 		() => void end(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }))
 	)
 	// QR gen
+	/** re-renders the pairing QR on screen, set while a QR flow is live on this connection */
+	let refreshPairingQR: (() => void) | undefined
 	ws.on('CB:iq,type:set,pair-device', async (stanza: BinaryNode) => {
 		const iq: BinaryNode = {
 			tag: 'iq',
@@ -885,7 +940,18 @@ export const makeSocket = (config: SocketConfig) => {
 		const refNodes = getBinaryNodeChildren(pairDeviceNode, 'ref')
 		const noiseKeyB64 = Buffer.from(creds.noiseKey.public).toString('base64')
 		const identityKeyB64 = Buffer.from(creds.signedIdentityKey.public).toString('base64')
-		const advB64 = creds.advSecretKey
+		let currentRef: string | undefined
+		// the adv secret is read per render: companion_reg_refresh rotates it while a QR is shown
+		const renderQR = (ref: string) => {
+			const qr = buildPairingQRData(ref, noiseKeyB64, identityKeyB64, creds.advSecretKey, browser)
+			ev.emit('connection.update', { qr })
+		}
+
+		refreshPairingQR = () => {
+			if (currentRef && ws.isOpen) {
+				renderQR(currentRef)
+			}
+		}
 
 		let qrMs = qrTimeout || 60_000 // time to let a QR live
 		const genPairQR = () => {
@@ -899,16 +965,31 @@ export const makeSocket = (config: SocketConfig) => {
 				return
 			}
 
-			const ref = (refNode.content as Buffer).toString('utf-8')
-			const qr = buildPairingQRData(ref, noiseKeyB64, identityKeyB64, advB64, browser)
-
-			ev.emit('connection.update', { qr })
+			currentRef = (refNode.content as Buffer).toString('utf-8')
+			renderQR(currentRef)
 
 			qrTimer = setTimeout(genPairQR, qrMs)
 			qrMs = qrTimeout || 20_000 // shorter subsequent qrs
 		}
 
 		genPairQR()
+	})
+	// Server retires unpaired companion registration material: rotate adv secret and re-render current QR
+	ws.on('CB:notification,type:companion_reg_refresh', (node: BinaryNode) => {
+		if (!getBinaryNodeChild(node, 'companion_reg_refresh') && !getBinaryNodeChild(node, 'pair-device-rotate-qr')) {
+			logger.warn({ attrs: node.attrs }, 'companion_reg_refresh without an expected child, ignoring')
+			return
+		}
+
+		if (creds.me) {
+			logger.debug('ignoring companion_reg_refresh: pairing already completed or in progress')
+			return
+		}
+
+		creds.advSecretKey = randomBytes(32).toString('base64')
+		ev.emit('creds.update', { advSecretKey: creds.advSecretKey })
+		logger.info('rotated adv secret on companion_reg_refresh')
+		refreshPairingQR?.()
 	})
 	// device paired for the first time
 	// if device pairs successfully, the server asks to restart the connection
@@ -1006,13 +1087,54 @@ export const makeSocket = (config: SocketConfig) => {
 		void end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }))
 	})
 
+	/**
+	 * The server delivers the offline catch-up one batch per offline_batch request and
+	 * holds the rest, live stanzas included, until asked again.
+	 */
+	const requestOfflineBatch = async () => {
+		offlineStanzasSinceRequest = 0
+		try {
+			await sendNode({
+				tag: 'ib',
+				attrs: {},
+				content: [{ tag: 'offline_batch', attrs: { count: OFFLINE_BATCH_SIZE.toString() } }]
+			})
+		} catch (error) {
+			logger.warn({ error }, 'failed to request offline batch')
+		}
+	}
+
+	const stopOfflineCatchUp = () => {
+		offlineCatchUpActive = false
+		offlineStanzasSinceRequest = 0
+		clearTimeout(offlineBatchTimer)
+		offlineBatchTimer = undefined
+	}
+
+	/** counts a stanza of the offline catch-up and asks for the next batch once the current one stops arriving */
+	const noteOfflineStanza = (frame: BinaryNode) => {
+		if (!offlineCatchUpActive || frame.attrs?.offline === undefined) {
+			return
+		}
+
+		offlineStanzasSinceRequest += 1
+		clearTimeout(offlineBatchTimer)
+		offlineBatchTimer = setTimeout(() => {
+			offlineBatchTimer = undefined
+			if (closed || !offlineCatchUpActive || !offlineStanzasSinceRequest) {
+				return
+			}
+
+			logger.debug({ received: offlineStanzasSinceRequest }, 'requesting next offline batch')
+			void requestOfflineBatch()
+		}, OFFLINE_BATCH_DEBOUNCE_MS)
+	}
+
 	ws.on('CB:ib,,offline_preview', async (node: BinaryNode) => {
 		logger.info('offline preview received', JSON.stringify(node))
-		await sendNode({
-			tag: 'ib',
-			attrs: {},
-			content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
-		})
+		stopOfflineCatchUp()
+		offlineCatchUpActive = true
+		await requestOfflineBatch()
 	})
 
 	ws.on('CB:ib,,edge_routing', (node: BinaryNode) => {
@@ -1038,6 +1160,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 	// called when all offline notifs are handled
 	ws.on('CB:ib,,offline', (node: BinaryNode) => {
+		stopOfflineCatchUp()
 		const child = getBinaryNodeChild(node, 'offline')
 		const offlineNotifs = +(child?.attrs.count || 0)
 

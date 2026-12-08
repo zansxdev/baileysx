@@ -11,6 +11,7 @@ type ProcessMessageContext = {
     options: RequestInit;
     signalRepository: SignalRepositoryWithLIDStore;
     getMessage: SocketConfig['getMessage'];
+    getMessageSecret?: (key: WAMessageKey, alternateChatJid?: string) => Promise<Uint8Array | undefined>;
     upsertMessage?: (msg: WAMessage, type: MessageUpsertType, extraEventData?: any) => Promise<void>;
     bypassViewOnce?: boolean;
 };
@@ -57,6 +58,6 @@ export declare function decryptPollVote({ encPayload, encIv }: proto.Message.IPo
  * @returns event response message
  */
 export declare function decryptEventResponse({ encPayload, encIv }: proto.Message.IPollEncValue, { eventCreatorJid, eventMsgId, eventEncKey, responderJid }: EventContext): proto.Message.EventResponseMessage;
-declare const processMessage: (message: WAMessage, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, signalRepository, keyStore, logger, options, getMessage, upsertMessage, bypassViewOnce }: ProcessMessageContext) => Promise<void>;
+declare const processMessage: (message: WAMessage, { shouldProcessHistoryMsg, placeholderResendCache, ev, creds, signalRepository, keyStore, logger, options, getMessage, getMessageSecret, upsertMessage, bypassViewOnce }: ProcessMessageContext) => Promise<void>;
 export default processMessage;
 //# sourceMappingURL=process-message.d.ts.map

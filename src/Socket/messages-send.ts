@@ -86,6 +86,54 @@ import {
 import { USyncQuery, USyncUser } from '../WAUSync'
 import { makeNewsletterSocket } from './newsletter'
 
+const HIDDEN_SECRET_ENC_TYPES = new Set([
+	proto.Message.SecretEncryptedMessage.SecretEncType.EVENT_EDIT,
+	proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+])
+
+const HIDDEN_PROTOCOL_TYPES = new Set([
+	proto.Message.ProtocolMessage.Type.EPHEMERAL_SYNC_RESPONSE,
+	proto.Message.ProtocolMessage.Type.REQUEST_WELCOME_MESSAGE,
+	proto.Message.ProtocolMessage.Type.GROUP_MEMBER_LABEL_CHANGE
+])
+
+/**
+ * Whether a recipient that cannot decrypt this message should hide it instead of
+ * showing a "waiting for this message" placeholder.
+ */
+const shouldHideDecryptFail = (message: proto.IMessage) => {
+	const content = normalizeMessageContent(message)
+	if (!content) {
+		return false
+	}
+
+	const protocol = content.protocolMessage
+	return !!(
+		content.reactionMessage ||
+		content.encReactionMessage ||
+		content.pollUpdateMessage?.vote ||
+		content.keepInChatMessage ||
+		content.editedMessage ||
+		content.pinInChatMessage ||
+		content.botInvokeMessage?.message?.protocolMessage?.type ===
+			proto.Message.ProtocolMessage.Type.REQUEST_WELCOME_MESSAGE ||
+		content.encEventResponseMessage ||
+		(typeof content.secretEncryptedMessage?.secretEncType === 'number' &&
+			HIDDEN_SECRET_ENC_TYPES.has(content.secretEncryptedMessage.secretEncType)) ||
+		content.messageHistoryNotice ||
+		content.statusNotificationMessage ||
+		(protocol &&
+			(protocol.editedMessage || (typeof protocol.type === 'number' && HIDDEN_PROTOCOL_TYPES.has(protocol.type))))
+	)
+}
+
+/** Whether the content is view once media; a view once wrapper around anything else does not count */
+const isViewOnceMedia = (message: proto.IMessage) => {
+	const inner = message.ephemeralMessage?.message ?? message
+	const wrapped = (inner.viewOnceMessage || inner.viewOnceMessageV2 || inner.viewOnceMessageV2Extension)?.message
+	return !!(wrapped?.imageMessage || wrapped?.videoMessage || wrapped?.ptvMessage || wrapped?.audioMessage)
+}
+
 export const makeMessagesSocket = (config: SocketConfig) => {
 	const {
 		logger,
@@ -109,7 +157,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		sendNode,
 		groupMetadata,
 		groupToggleEphemeral,
-		registerSocketEndHandler
+		registerSocketEndHandler,
+		rememberMessageSecret
 	} = sock
 
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
@@ -131,7 +180,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	const devicesMutex = makeMutex()
 
 	// Initialize message retry manager if enabled
-	const messageRetryManager = enableRecentMessageCache ? new MessageRetryManager(logger, maxMsgRetryCount) : null
+	const messageRetryManager = enableRecentMessageCache
+		? new MessageRetryManager(logger, maxMsgRetryCount, config.recentMessageCache)
+		: null
 
 	// Prevent race conditions in Signal session encryption by user
 	const encryptionMutex = makeKeyedMutex()
@@ -578,7 +629,11 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		let shouldIncludeDeviceIdentity = false
 		const meId = authState.creds.me!.id
 		const meLid = authState.creds.me?.lid
-		const meLidUser = meLid ? jidDecode(meLid)?.user : null
+		// areJidsSameUser compares only the user part, and a PN can share its digits with our LID
+		const isOwnDevice = (deviceJid: string) =>
+			isLidUser(deviceJid) || isHostedLidUser(deviceJid)
+				? !!meLid && areJidsSameUser(deviceJid, meLid)
+				: areJidsSameUser(deviceJid, meId)
 
 		const encryptionPromises = (patchedMessages as any).map(
 			async ({ recipientJid: jid, message: patchedMessage }: any) => {
@@ -588,16 +643,11 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					let msgToEncrypt = patchedMessage
 
 					if (dsmMessage) {
-						const { user: targetUser } = jidDecode(jid)!
-						const { user: ownPnUser } = jidDecode(meId)!
-						const ownLidUser = meLidUser
-
-						const isOwnUser = targetUser === ownPnUser || (ownLidUser && targetUser === ownLidUser)
 						const isExactSenderDevice = jid === meId || (meLid && jid === meLid)
 
-						if (isOwnUser && !isExactSenderDevice) {
+						if (isOwnDevice(jid) && !isExactSenderDevice) {
 							msgToEncrypt = dsmMessage
-							logger.debug({ jid, targetUser }, 'Using DSM for own device')
+							logger.debug({ jid }, 'Using DSM for own device')
 						}
 					}
 
@@ -726,6 +776,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		const meLid = authState.creds.me?.lid
 		const { user: mePnUser } = jidDecode(meId)!
 		const { user: meLidUser } = meLid ? jidDecode(meLid)! : { user: null }
+		const isOwnDevice = (deviceJid: string) =>
+			isLidUser(deviceJid) || isHostedLidUser(deviceJid)
+				? !!meLid && areJidsSameUser(deviceJid, meLid)
+				: areJidsSameUser(deviceJid, meId)
 		const isRetryResend = Boolean(participant?.jid)
 		let shouldIncludeDeviceIdentity = isRetryResend
 		const statusJid = 'status@broadcast'
@@ -747,6 +801,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		const binaryNodeContent: BinaryNode[] = []
 		const devices: DeviceWithJid[] = []
 		let reportingMessage: proto.IMessage | undefined
+
+		if (!isRetryResend) {
+			rememberMessageSecret?.({ remoteJid: destinationJid, id: msgId }, message)
+		}
 
 		const meMsg: proto.IMessage = {
 			deviceSentMessage: {
@@ -805,8 +863,13 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				return
 			}
 
-			if (normalizeMessageContent(message)?.pinInChatMessage || normalizeMessageContent(message)?.reactionMessage) {
-				extraAttrs['decrypt-fail'] = 'hide' // todo: expand for reactions and other types
+			if (shouldHideDecryptFail(message)) {
+				extraAttrs['decrypt-fail'] = 'hide'
+			}
+
+			// WA Web marks view once media on the stanza too, not only in the protobuf (WAWebSendMsgMetaNode)
+			if (isViewOnceMedia(message)) {
+				binaryNodeContent.push({ tag: 'meta', attrs: { view_once: 'true' } })
 			}
 
 			let groupSenderKeyMap: Record<string, boolean> | undefined
@@ -1048,17 +1111,14 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				const meRecipients: string[] = []
 				const otherRecipients: string[] = []
 
-				for (const { user, jid } of devices) {
+				for (const { jid } of devices) {
 					const isExactSenderDevice = jid === meId || (meLid && jid === meLid)
 					if (isExactSenderDevice) {
 						logger.debug({ jid, meId, meLid }, 'Skipping exact sender device (whatsmeow pattern)')
 						continue
 					}
 
-					// Check if this is our device (could match either PN or LID user)
-					const isMe = user === mePnUser || user === meLidUser
-
-					if (isMe) {
+					if (isOwnDevice(jid)) {
 						meRecipients.push(jid)
 					} else {
 						otherRecipients.push(jid)
@@ -1088,8 +1148,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			}
 
 			if (isRetryResend) {
-				const isParticipantLid = isLidUser(participant!.jid)
-				const isMe = areJidsSameUser(participant!.jid, isParticipantLid ? meLid : meId)
+				const isMe = isOwnDevice(participant!.jid)
 
 				let messageToSend = message
 				if (isGroupOrStatus) {
@@ -1138,7 +1197,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					attrs: {
 						v: '2',
 						type,
-						count: participant!.count.toString()
+						count: participant!.count.toString(),
+						// preserve enc attributes on retry resend; phash describes fan-out only
+						...(extraAttrs['mediatype'] ? { mediatype: extraAttrs['mediatype'] } : {}),
+						...(extraAttrs['decrypt-fail'] ? { 'decrypt-fail': extraAttrs['decrypt-fail'] } : {})
 					},
 					content: encryptedContent
 				})
@@ -1230,7 +1292,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					}
 				}
 
-				if (bizNode) {
+				if (bizNode && !additionalNodes?.some(n => n.tag === 'biz')) {
 					;(stanza.content as BinaryNode[]).push(bizNode)
 				}
 			}
@@ -1242,7 +1304,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				if (isJidGroup(destinationJid)) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
-				} else if (areJidsSameUser(participant.jid, meId) || (!!meLid && areJidsSameUser(participant.jid, meLid))) {
+				} else if (isOwnDevice(participant.jid)) {
 					stanza.attrs.to = participant.jid
 					stanza.attrs.recipient = destinationJid
 				} else {

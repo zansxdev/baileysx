@@ -70,6 +70,10 @@ export declare const MEDIA_KEYS: MediaType[];
 /** 120s timeout for history sync stall detection, same as WA Web's handleChunkProgress / restartPausedTimer (g = 120) */
 export declare const HISTORY_SYNC_PAUSED_TIMEOUT_MS = 120000;
 export declare const MIN_PREKEY_COUNT = 5;
+/** stanzas asked for in each offline_batch request during the offline catch-up */
+export declare const OFFLINE_BATCH_SIZE = 100;
+/** quiet time after the last offline stanza before the next batch is requested, same as WA Web's WAWebOfflineHandler */
+export declare const OFFLINE_BATCH_DEBOUNCE_MS = 100;
 export declare const INITIAL_PREKEY_COUNT = 812;
 export declare const UPLOAD_TIMEOUT = 30000;
 export declare const TimeMs: {

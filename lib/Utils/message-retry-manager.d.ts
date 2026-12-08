@@ -1,4 +1,5 @@
 import type { proto } from '../../WAProto/index.js';
+import type { RecentMessageCacheConfig } from '../Types/index.js';
 import type { ILogger } from './logger.js';
 export interface RecentMessageKey {
     to: string;
@@ -51,15 +52,17 @@ export declare class MessageRetryManager {
     private pendingPhoneRequests;
     private readonly maxMsgRetryCount;
     private statistics;
-    constructor(logger: ILogger, maxMsgRetryCount: number);
+    constructor(logger: ILogger, maxMsgRetryCount: number, cacheConfig?: RecentMessageCacheConfig);
     /**
      * Add a recent message to the cache for retry handling
      */
     addRecentMessage(to: string, id: string, message: proto.IMessage): void;
     /**
-     * Get a recent message from the cache
+     * Get a recent message from the cache.
+     * Checks both exact `to` and normalized user / LID-PN alternate JIDs so companion
+     * devices or PN<->LID addressing shifts do not cause cache misses.
      */
-    getRecentMessage(to: string, id: string): RecentMessage | undefined;
+    getRecentMessage(to: string, id: string, alternateTo?: string | (string | undefined)[]): RecentMessage | undefined;
     /**
      * Check if a session should be recreated based on retry count, history, and error code.
      * MAC errors (codes 4 and 7) trigger immediate session recreation regardless of timeout.
@@ -90,7 +93,9 @@ export declare class MessageRetryManager {
      */
     hasExceededMaxRetries(messageId: string): boolean;
     /**
-     * Mark retry as successful
+     * Mark retry as successful.
+     * Intentionally keeps the sent message cached until natural TTL/LRU expiry so multiple
+     * companion devices or subsequent retries for the same message ID can still be served.
      */
     markRetrySuccess(messageId: string): void;
     /**

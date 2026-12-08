@@ -5,8 +5,8 @@ import Long from 'long'
 import { proto } from '../../WAProto/index.js'
 import {
 	DEFAULT_CACHE_TTLS,
+	INITIAL_PREKEY_COUNT,
 	KEY_BUNDLE_TYPE,
-	MIN_PREKEY_COUNT,
 	PLACEHOLDER_MAX_AGE_SECONDS,
 	STATUS_EXPIRY_SECONDS
 } from '../Defaults'
@@ -47,6 +47,7 @@ import {
 	MISSING_KEYS_ERROR_TEXT,
 	NACK_REASONS,
 	NO_MESSAGE_FOUND_ERROR_TEXT,
+	runDetached,
 	SERVER_ERROR_CODES,
 	toNumber,
 	unixTimestampSeconds,
@@ -76,6 +77,8 @@ import {
 	getBinaryNodeChildString,
 	getBinaryNodeChildUInt,
 	getLidForPn,
+	getPnForLid,
+	isHostedLidUser,
 	isJidGroup,
 	isJidNewsletter,
 	isJidStatusBroadcast,
@@ -141,6 +144,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	} = sock
 
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
+	const getPNForLID = signalRepository.lidMapping.getPNForLID.bind(signalRepository.lidMapping)
 
 	/** this mutex ensures that each retryRequest will wait for the previous one to finish */
 	const retryMutex = makeMutex()
@@ -546,7 +550,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	}
 
 	const sendMessageAck = async (node: BinaryNode, errorCode?: number) => {
-		const stanza = buildAckStanza(node, errorCode, authState.creds.me!.id)
+		const stanza = buildAckStanza(node, errorCode, authState.creds.me?.id)
 		logger.debug({ recv: { tag: node.tag, attrs: node.attrs }, sent: stanza.attrs }, 'sent ack')
 		await sendNode(stanza)
 	}
@@ -771,18 +775,27 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 
 			const countChild = getBinaryNodeChild(node, 'count')
-			const count = +countChild!.attrs.value!
-			const shouldUploadMorePreKeys = count < MIN_PREKEY_COUNT
-
-			logger.debug({ count, shouldUploadMorePreKeys }, 'recv pre-key count')
-			if (shouldUploadMorePreKeys) {
-				if (stanzaId) inFlightPreKeyLow.add(stanzaId)
-				try {
-					await uploadPreKeys()
-				} finally {
-					if (stanzaId) inFlightPreKeyLow.delete(stanzaId)
-				}
+			// WA Web (WAWebHandlePreKeyLow) only refills one-time pre-keys when <count> is present
+			if (!countChild) {
+				logger.debug({ node }, 'encrypt notification without <count>, nothing to upload')
+				return
 			}
+
+			const count = +countChild.attrs.value!
+			logger.debug({ count }, 'recv pre-key count, uploading pre-keys')
+			if (stanzaId) inFlightPreKeyLow.add(stanzaId)
+			// Run detached outside notificationMutex so other notifications/acks are not blocked by upload
+			runDetached(
+				async () => {
+					try {
+						await uploadPreKeys(INITIAL_PREKEY_COUNT)
+					} finally {
+						if (stanzaId) inFlightPreKeyLow.delete(stanzaId)
+					}
+				},
+				logger,
+				{ op: 'preKeyLow.uploadPreKeys', stanzaId }
+			)
 		} else {
 			const result = await handleIdentityChange(node, {
 				meId: authState.creds.me?.id,
@@ -1067,10 +1080,16 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 				break
 			case 'server_sync':
-				const update = getBinaryNodeChild(node, 'collection')
-				if (update) {
-					const name = update.attrs.name as WAPatchName
-					await resyncAppState([name], false)
+				// WA Web acks immediately and runs each collection resync detached so a slow download
+				// never blocks notification acks or the remaining collections.
+				const collections = getBinaryNodeChildren(node, 'collection')
+					.map(({ attrs }) => attrs.name as WAPatchName)
+					.filter(Boolean)
+				for (const collection of new Set(collections)) {
+					runDetached(() => resyncAppState([collection], false), logger, {
+						op: 'server_sync.resyncAppState',
+						collection
+					})
 				}
 
 				break
@@ -1337,6 +1356,29 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		const retryCount = +retryNode.attrs.count! || 1
 		const msgId = ids[0]
 
+		// Resolve PN <-> LID alternates for retry cache and getMessage fallback
+		const alternateJids = new Set<string>()
+		const normalizedRemote = jidNormalizedUser(remoteJid)
+		if (isLidUser(remoteJid) || isHostedLidUser(remoteJid)) {
+			const cachedPn = getPnForLid(remoteJid)
+			if (cachedPn) alternateJids.add(cachedPn)
+			const storedPn = await getPNForLID(normalizedRemote || remoteJid).catch(() => undefined)
+			if (storedPn) alternateJids.add(jidNormalizedUser(storedPn))
+		} else if (isPnUser(remoteJid)) {
+			const cachedLid = getLidForPn(remoteJid)
+			if (cachedLid) alternateJids.add(cachedLid)
+			const storedLid = await getLIDForPN(normalizedRemote || remoteJid).catch(() => undefined)
+			if (storedLid) alternateJids.add(jidNormalizedUser(storedLid))
+		}
+		for (const hintJid of [key.remoteJidAlt, receiptNode.attrs.sender_pn, receiptNode.attrs.participant_pn]) {
+			if (hintJid) {
+				alternateJids.add(hintJid)
+				alternateJids.add(jidNormalizedUser(hintJid))
+			}
+		}
+		alternateJids.delete(remoteJid)
+		const alternateList = Array.from(alternateJids)
+
 		// Try to get messages from cache first, then fallback to getMessage
 		const msgs: (proto.IMessage | undefined)[] = []
 		for (const id of ids) {
@@ -1344,7 +1386,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 			// Try to get from retry cache first if enabled
 			if (messageRetryManager) {
-				const cachedMsg = messageRetryManager.getRecentMessage(remoteJid, id)
+				const cachedMsg = messageRetryManager.getRecentMessage(remoteJid, id, alternateList)
 				if (cachedMsg) {
 					msg = cachedMsg.message
 					logger.debug({ jid: remoteJid, id }, 'found message in retry cache')
@@ -1354,12 +1396,19 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				}
 			}
 
-			// Fallback to getMessage if not found in cache
-			if (!msg) {
+			// Fallback to getMessage if not found in cache (trying primary key then PN/LID alternates)
+			if (!msg && getMessage) {
 				msg = await getMessage({ ...key, id })
+				if (!msg) {
+					for (const altJid of alternateList) {
+						msg = await getMessage({ ...key, remoteJid: altJid, id })
+						if (msg) {
+							break
+						}
+					}
+				}
 				if (msg) {
 					logger.debug({ jid: remoteJid, id }, 'found message via getMessage')
-					// Also mark as successful if found via getMessage
 					if (messageRetryManager) {
 						messageRetryManager.markRetrySuccess(id)
 					}
@@ -1476,7 +1525,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const handleReceipt = async (node: BinaryNode) => {
 		const { attrs, content } = node
-		const isLid = attrs.from!.includes('lid')
+		const isLid = (attrs.participant || attrs.from)!.includes('lid')
 		const isNodeFromMe = areJidsSameUser(
 			attrs.participant || attrs.from,
 			isLid ? authState.creds.me?.lid : authState.creds.me?.id
@@ -1634,9 +1683,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			await messageMutex.mutex(async () => {
 				await decrypt()
 
-				if (msg.key?.remoteJid && msg.key?.id && msg.message && messageRetryManager) {
-					messageRetryManager.addRecentMessage(msg.key.remoteJid, msg.key.id, msg.message)
-				}
+				// Received messages must not go into the retry cache (GHSA-mchp-4q3r-rw7m).
+				// Outgoing messages are cached when relayed in messages-send.ts.
 
 				// message failed to decrypt
 				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT && msg.category !== 'peer') {

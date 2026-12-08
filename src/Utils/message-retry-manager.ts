@@ -1,9 +1,13 @@
 import { LRUCache } from 'lru-cache'
 import type { proto } from '../../WAProto/index.js'
+import type { RecentMessageCacheConfig } from '../Types'
+import { jidNormalizedUser } from '../WABinary'
 import type { ILogger } from './logger'
 
 /** Number of sent messages to cache in memory for handling retry receipts */
-const RECENT_MESSAGES_SIZE = 512
+const DEFAULT_RECENT_MESSAGES_SIZE = 256
+/** Retention duration for sent messages in memory (30 minutes) */
+const DEFAULT_RECENT_MESSAGES_TTL_MS = 30 * 60 * 1000
 
 const MESSAGE_KEY_SEPARATOR = '\u0000'
 
@@ -63,18 +67,7 @@ export enum RetryReason {
 const MAC_ERROR_CODES = new Set([RetryReason.SignalErrorInvalidMessage, RetryReason.SignalErrorBadMac])
 
 export class MessageRetryManager {
-	private recentMessagesMap = new LRUCache<string, RecentMessage>({
-		max: RECENT_MESSAGES_SIZE,
-		ttl: 5 * 60 * 1000,
-		ttlAutopurge: true,
-		dispose: (_value: RecentMessage, key: string) => {
-			const separatorIndex = key.lastIndexOf(MESSAGE_KEY_SEPARATOR)
-			if (separatorIndex > -1) {
-				const messageId = key.slice(separatorIndex + MESSAGE_KEY_SEPARATOR.length)
-				this.messageKeyIndex.delete(messageId)
-			}
-		}
-	})
+	private recentMessagesMap: LRUCache<string, RecentMessage>
 	private messageKeyIndex = new Map<string, string>()
 	private sessionRecreateHistory = new LRUCache<string, number>({
 		ttl: RECREATE_SESSION_TIMEOUT * 2,
@@ -103,9 +96,24 @@ export class MessageRetryManager {
 
 	constructor(
 		private logger: ILogger,
-		maxMsgRetryCount: number
+		maxMsgRetryCount: number,
+		cacheConfig?: RecentMessageCacheConfig
 	) {
 		this.maxMsgRetryCount = maxMsgRetryCount
+		const maxMessages = Math.max(1, cacheConfig?.maxMessages ?? DEFAULT_RECENT_MESSAGES_SIZE)
+		const ttlMs = Math.max(1000, cacheConfig?.ttlMs ?? DEFAULT_RECENT_MESSAGES_TTL_MS)
+		this.recentMessagesMap = new LRUCache<string, RecentMessage>({
+			max: maxMessages,
+			ttl: ttlMs,
+			ttlAutopurge: true,
+			dispose: (_value: RecentMessage, key: string) => {
+				const separatorIndex = key.lastIndexOf(MESSAGE_KEY_SEPARATOR)
+				if (separatorIndex > -1) {
+					const messageId = key.slice(separatorIndex + MESSAGE_KEY_SEPARATOR.length)
+					this.messageKeyIndex.delete(messageId)
+				}
+			}
+		})
 	}
 
 	/**
@@ -126,12 +134,30 @@ export class MessageRetryManager {
 	}
 
 	/**
-	 * Get a recent message from the cache
+	 * Get a recent message from the cache.
+	 * Checks both exact `to` and normalized user / LID-PN alternate JIDs so companion
+	 * devices or PN<->LID addressing shifts do not cause cache misses.
 	 */
-	getRecentMessage(to: string, id: string): RecentMessage | undefined {
-		const key: RecentMessageKey = { to, id }
-		const keyStr = this.keyToString(key)
-		return this.recentMessagesMap.get(keyStr)
+	getRecentMessage(to: string, id: string, alternateTo?: string | (string | undefined)[]): RecentMessage | undefined {
+		const rawAlternates = Array.isArray(alternateTo) ? alternateTo : alternateTo ? [alternateTo] : []
+		const candidates = new Set<string>()
+		for (const jid of [to, ...rawAlternates]) {
+			if (!jid) continue
+			candidates.add(jid)
+			const normalized = jidNormalizedUser(jid)
+			if (normalized) {
+				candidates.add(normalized)
+			}
+		}
+
+		for (const candidate of candidates) {
+			const hit = this.recentMessagesMap.get(this.keyToString({ to: candidate, id }))
+			if (hit) {
+				return hit
+			}
+		}
+
+		return undefined
 	}
 
 	/**
@@ -236,14 +262,14 @@ export class MessageRetryManager {
 	}
 
 	/**
-	 * Mark retry as successful
+	 * Mark retry as successful.
+	 * Intentionally keeps the sent message cached until natural TTL/LRU expiry so multiple
+	 * companion devices or subsequent retries for the same message ID can still be served.
 	 */
 	markRetrySuccess(messageId: string): void {
 		this.statistics.successfulRetries++
-		// Clean up retry counter for successful message
 		this.retryCounters.delete(messageId)
 		this.cancelPendingPhoneRequest(messageId)
-		this.removeRecentMessage(messageId)
 	}
 
 	/**

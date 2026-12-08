@@ -482,3 +482,18 @@ export function bytesToCrockford(buffer: Buffer): string {
 export function encodeNewsletterMessage(message: proto.IMessage): Uint8Array {
 	return proto.Message.encode(message).finish()
 }
+
+/**
+ * Runs async work detached on the next microtask, logging any synchronous or async error.
+ */
+export function runDetached(
+	work: () => Promise<unknown>,
+	logger: { warn?: (obj: unknown, msg?: string) => void; error?: (obj: unknown, msg?: string) => void },
+	context: Record<string, unknown> = {}
+): void {
+	Promise.resolve()
+		.then(work)
+		.catch((err: unknown) => {
+			logger.error?.({ ...context, err }, 'detached task failed')
+		})
+}

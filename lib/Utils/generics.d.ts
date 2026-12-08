@@ -89,4 +89,11 @@ export declare function trimUndefined(obj: {
 };
 export declare function bytesToCrockford(buffer: Buffer): string;
 export declare function encodeNewsletterMessage(message: proto.IMessage): Uint8Array;
+/**
+ * Runs async work detached on the next microtask, logging any synchronous or async error.
+ */
+export declare function runDetached(work: () => Promise<unknown>, logger: {
+    warn?: (obj: unknown, msg?: string) => void;
+    error?: (obj: unknown, msg?: string) => void;
+}, context?: Record<string, unknown>): void;
 //# sourceMappingURL=generics.d.ts.map

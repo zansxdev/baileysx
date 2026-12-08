@@ -14,6 +14,16 @@ export declare const makeChatsSocket: (config: SocketConfig) => {
         /** AB prop 14303: issue tctokens to LID instead of PN. WA Web default: false. */
         lidTrustedTokenIssueToLid: boolean;
     };
+    rememberMessageSecret: (key: {
+        remoteJid?: string | null;
+        remoteJidAlt?: string | null;
+        id?: string | null;
+    }, message?: proto.IMessage | null) => void;
+    getMessageSecret: (key: {
+        remoteJid?: string | null;
+        remoteJidAlt?: string | null;
+        id?: string | null;
+    }, alternateChatJid?: string) => Promise<Uint8Array | undefined>;
     createCallLink: (type: "audio" | "video", event?: {
         startTime: number;
     }, timeoutMs?: number) => Promise<string | undefined>;
