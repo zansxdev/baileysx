@@ -82,5 +82,53 @@ describe('decodeMessageNode', () => {
 			expect(result.fullMessage.key.participant).toBe(PEER_ID)
 			expect(result.author).toBe(PEER_ID)
 		})
+
+		it('does not leak own sender_pn into remoteJidAlt on outgoing fromMe DM to LID peer', () => {
+			const peerLid = '123209894612993@lid'
+			const stanza = message({
+				id: 'MSG_FROM_ME_LID',
+				from: ME_LID,
+				recipient: peerLid,
+				sender_pn: ME_ID,
+				addressing_mode: 'lid'
+			})
+			const result = decodeMessageNode(stanza, ME_ID, ME_LID)
+
+			expect(result.fullMessage.key.fromMe).toBe(true)
+			expect(result.fullMessage.key.remoteJid).toBe(peerLid)
+			expect(result.fullMessage.key.remoteJidAlt).toBeUndefined()
+		})
+
+		it('uses recipient_pn / peer_recipient_pn as remoteJidAlt on outgoing fromMe DM to LID peer', () => {
+			const peerLid = '123209894612993@lid'
+			const stanza = message({
+				id: 'MSG_FROM_ME_LID_WITH_PEER_PN',
+				from: ME_LID,
+				recipient: peerLid,
+				sender_pn: ME_ID,
+				peer_recipient_pn: PEER_ID,
+				addressing_mode: 'lid'
+			})
+			const result = decodeMessageNode(stanza, ME_ID, ME_LID)
+
+			expect(result.fullMessage.key.fromMe).toBe(true)
+			expect(result.fullMessage.key.remoteJid).toBe(peerLid)
+			expect(result.fullMessage.key.remoteJidAlt).toBe(PEER_ID)
+		})
+
+		it('preserves incoming LID DM sender_pn as remoteJidAlt', () => {
+			const peerLid = '123209894612993@lid'
+			const stanza = message({
+				id: 'MSG_INCOMING_LID',
+				from: peerLid,
+				sender_pn: PEER_ID,
+				addressing_mode: 'lid'
+			})
+			const result = decodeMessageNode(stanza, ME_ID, ME_LID)
+
+			expect(result.fullMessage.key.fromMe).toBeFalsy()
+			expect(result.fullMessage.key.remoteJid).toBe(peerLid)
+			expect(result.fullMessage.key.remoteJidAlt).toBe(PEER_ID)
+		})
 	})
 })

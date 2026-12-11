@@ -1669,14 +1669,23 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			if (!!alt) {
 				const altServer = jidDecode(alt)?.server
 				const primaryJid = msg.key.participant || msg.key.remoteJid!
-				if (altServer === 'lid') {
-					if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
-						await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: primaryJid }])
-						await signalRepository.migrateSession(primaryJid, alt)
+				const primaryIsLid = isLidUser(primaryJid) || isHostedLidUser(primaryJid)
+				const altIsLid = altServer === 'lid' || altServer === 'hosted.lid'
+				const meId = authState.creds.me!.id
+				const meLid = authState.creds.me!.lid || ''
+				const primaryIsMe = areJidsSameUser(primaryJid, meId) || Boolean(meLid && areJidsSameUser(primaryJid, meLid))
+				const altIsMe = areJidsSameUser(alt, meId) || Boolean(meLid && areJidsSameUser(alt, meLid))
+
+				if (primaryIsLid !== altIsLid && primaryIsMe === altIsMe) {
+					if (altIsLid) {
+						if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
+							await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: primaryJid }])
+							await signalRepository.migrateSession(primaryJid, alt)
+						}
+					} else {
+						await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
+						await signalRepository.migrateSession(alt, primaryJid)
 					}
-				} else {
-					await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
-					await signalRepository.migrateSession(alt, primaryJid)
 				}
 			}
 
@@ -1822,8 +1831,16 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					const isNewsletter = isJidNewsletter(msg.key.remoteJid!)
 					if (!isNewsletter) {
 						if (!isJidGroup(msg.key.remoteJid!) && isLidUser(msg.key.remoteJid!)) {
-							const targetJid = node.attrs.sender_pn || node.attrs.peer_recipient_pn
-							if (targetJid) {
+							const meId = authState.creds.me?.id
+							const meLid = authState.creds.me?.lid
+							const remoteIsMe = Boolean(meLid && areJidsSameUser(msg.key.remoteJid!, meLid))
+							const targetJid = msg.key.fromMe
+								? (remoteIsMe
+									? (node.attrs.recipient_pn || node.attrs.peer_recipient_pn || node.attrs.sender_pn)
+									: (node.attrs.recipient_pn || node.attrs.peer_recipient_pn))
+								: (node.attrs.sender_pn || node.attrs.peer_recipient_pn)
+							const targetIsMe = Boolean(targetJid && meId && areJidsSameUser(targetJid, meId))
+							if (targetJid && isPnUser(targetJid) && remoteIsMe === targetIsMe) {
 								storeLidPnMapping(msg.key.remoteJid!, targetJid)
 								msg.key.remoteJid = targetJid
 							}
