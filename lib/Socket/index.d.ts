@@ -62,7 +62,7 @@ declare const makeWASocket: (config: UserFacingSocketConfig) => {
     updateCoverPhoto: (photo: import("../index.js").WAMediaUpload) => Promise<number>;
     removeCoverPhoto: (id: string) => Promise<any>;
     sendMessageAck: (node: import("../index.js").BinaryNode, errorCode?: number) => Promise<void>;
-    sendRetryRequest: (node: import("../index.js").BinaryNode, forceIncludeKeys?: boolean) => Promise<void>;
+    sendRetryRequest: (node: import("../index.js").BinaryNode, forceIncludeKeys?: boolean, statusSessionMode?: 0 | 2 | 1 | 3 | undefined, decodedStatusKind?: import("../index.js").WAMessage["statusKind"]) => Promise<void>;
     rejectCall: (callId: string, callFrom: string) => Promise<void>;
     fetchMessageHistory: (count: number, oldestMsgKey: import("../index.js").WAMessageKey, oldestMsgTimestamp: number | import("long").default) => Promise<string>;
     requestPlaceholderResend: (messageKey: import("../index.js").WAMessageKey, msgData?: Partial<import("../index.js").WAMessage>) => Promise<string | undefined>;
@@ -83,7 +83,7 @@ declare const makeWASocket: (config: UserFacingSocketConfig) => {
         mediaKey: NonSharedBuffer;
     }>;
     relayInteractiveMessage: (jid: string, interactive: any, options?: import("../index.js").MessageRelayOptions) => Promise<string>;
-    sendReceipt: (jid: string, participant: string | undefined, messageIds: string[], type: import("../index.js").MessageReceiptType) => Promise<void>;
+    sendReceipt: (jid: string, participant: string | undefined, messageIds: string[], type: import("../index.js").MessageReceiptType, receiptClass?: "status") => Promise<void>;
     sendReceipts: (keys: import("../index.js").WAMessageKey[], type: import("../index.js").MessageReceiptType) => Promise<void>;
     readMessages: (keys: import("../index.js").WAMessageKey[]) => Promise<void>;
     refreshMediaConn: (forceGet?: boolean) => Promise<import("../index.js").MediaConnInfo>;

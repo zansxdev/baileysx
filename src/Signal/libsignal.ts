@@ -81,6 +81,7 @@ export function makeLibSignalRepository(
 ): SignalRepositoryWithLIDStore {
 	const lidMapping = new LIDMappingStore(auth.keys as SignalKeyStoreWithTransaction, logger, pnToLIDFunc)
 	const storage = signalStorage(auth, lidMapping)
+	const statusStorage = scopedSignalStorage(storage, 'status')
 
 	const parsedKeys = auth.keys as SignalKeyStoreWithTransaction
 	const migratedSessionCache = new LRUCache<string, true>({
@@ -103,6 +104,7 @@ export function makeLibSignalRepository(
 	}
 
 	const repository: SignalRepositoryWithLIDStore = {
+		supportsStatusSessions: true,
 		decryptGroupMessage({ group, authorJid, msg }) {
 			const senderName = jidToSignalSenderKeyName(group, authorJid)
 			const cipher = new GroupCipher(storage, senderName)
@@ -148,18 +150,23 @@ export function makeLibSignalRepository(
 				await builder.process(senderName, senderMsg)
 			}, item.groupId)
 		},
-		async decryptMessage({ jid, type, ciphertext }) {
+		async decryptMessage({ jid, type, ciphertext, sessionScope }) {
+			if (sessionScope !== undefined && sessionScope !== 'status') {
+				throw new Error('Unsupported session scope')
+			}
+
+			const activeStorage = sessionScope === 'status' ? statusStorage : storage
 			const addr = jidToSignalProtocolAddress(jid)
-			const session = new libsignal.SessionCipher(storage, addr)
+			const session = new libsignal.SessionCipher(activeStorage, addr)
 
 			// Extract and save sender's identity key before decryption for identity change detection
 			if (type === 'pkmsg') {
 				const identityKey = extractIdentityFromPkmsg(ciphertext)
 				if (identityKey) {
 					const addrStr = addr.toString()
-					const identityChanged = await storage.saveIdentity(addrStr, identityKey)
+					const identityChanged = await activeStorage.saveIdentity(addrStr, identityKey)
 					if (identityChanged) {
-						logger.info({ jid, addr: addrStr }, 'identity key changed or new contact, session will be re-established')
+						logger.info({ jid, addr: addrStr, sessionScope }, 'identity key changed or new contact, session will be re-established')
 					}
 				}
 			}
@@ -178,8 +185,7 @@ export function makeLibSignalRepository(
 				return result
 			}
 
-			// If it's not a sync message, we need to ensure atomicity
-			// For regular messages, we use a transaction to ensure atomicity
+			// Serialize default and status ratchets for the same peer so identity replacement stays atomic
 			return parsedKeys.transaction(async () => {
 				return await doDecrypt()
 			}, jid)
@@ -253,10 +259,15 @@ export function makeLibSignalRepository(
 		// Optimized direct access to LID mapping store
 		lidMapping,
 
-		async validateSession(jid: string) {
+		async validateSession(jid: string, sessionScope?: 'status') {
 			try {
+				if (sessionScope !== undefined && sessionScope !== 'status') {
+					return { exists: false, reason: 'unsupported session scope' }
+				}
+
+				const activeStorage = sessionScope === 'status' ? statusStorage : storage
 				const addr = jidToSignalProtocolAddress(jid)
-				const session = await storage.loadSession(addr.toString())
+				const session = await activeStorage.loadSession(addr.toString())
 
 				if (!session) {
 					return { exists: false, reason: 'no session' }
@@ -272,15 +283,26 @@ export function makeLibSignalRepository(
 			}
 		},
 
-		async deleteSession(jids: string[]) {
+		async deleteSession(jids: string[], sessionScope?: 'default' | 'status') {
 			if (!jids.length) return
+			if (sessionScope !== undefined && sessionScope !== 'default' && sessionScope !== 'status') {
+				throw new Error('Unsupported session deletion scope')
+			}
 
-			// Convert JIDs to signal addresses and prepare for bulk deletion
+			// Convert JIDs to wire signal addresses so deletion targets the exact rows load/store use
 			const sessionUpdates: { [key: string]: null } = {}
-			jids.forEach(jid => {
-				const addr = jidToSignalProtocolAddress(jid)
-				sessionUpdates[addr.toString()] = null
-			})
+			for (const jid of jids) {
+				const addrStr = jidToSignalProtocolAddress(jid).toString()
+				const wireAddr = await storage.resolveLIDSignalAddress(addrStr)
+				// Without a scope both ratchets go: callers reset a device, not one channel.
+				if (sessionScope !== 'status') {
+					sessionUpdates[wireAddr] = null
+				}
+
+				if (sessionScope !== 'default') {
+					sessionUpdates[statusSessionId(wireAddr)] = null
+				}
+			}
 
 			// Single transaction for all deletions
 			return parsedKeys.transaction(async () => {
@@ -327,17 +349,23 @@ export function makeLibSignalRepository(
 				return !migratedSessionCache.has(deviceKey)
 			})
 
-			// Bulk check session existence only for uncached devices
-			const deviceSessionKeys = uncachedDevices.map(device => `${user}.${device}`)
+			// Bulk check session existence (both chat and status rows) only for uncached devices
+			const deviceSessionKeys = uncachedDevices.flatMap(device => [
+				`${user}.${device}`,
+				statusSessionId(`${user}.${device}`)
+			])
 			const existingSessions = await parsedKeys.get('session', deviceSessionKeys)
 
-			// Step 3: Convert existing sessions to JIDs (only migrate sessions that exist)
+			// Step 3: Convert existing sessions to JIDs (dedupe per device across chat + status rows)
+			const seenDevices = new Set<string>()
 			const deviceJids: string[] = []
 			for (const [sessionKey, sessionData] of Object.entries(existingSessions)) {
 				if (sessionData) {
 					// Session exists in storage
-					const deviceStr = sessionKey.split('.')[1]
-					if (!deviceStr) continue
+					const baseKey = sessionKey.endsWith('_status') ? sessionKey.slice(0, -'_status'.length) : sessionKey
+					const deviceStr = baseKey.split('.')[1]
+					if (!deviceStr || seenDevices.has(deviceStr)) continue
+					seenDevices.add(deviceStr)
 					const deviceNum = parseInt(deviceStr)
 					let jid = deviceNum === 0 ? `${user}@s.whatsapp.net` : `${user}:${deviceNum}@s.whatsapp.net`
 					if (deviceNum === 99) {
@@ -391,39 +419,59 @@ export function makeLibSignalRepository(
 					const totalOps = migrationOps.length
 					let migratedCount = 0
 
-					// Bulk fetch PN sessions - already exist (verified during device discovery)
-					const pnAddrStrings = Array.from(new Set(migrationOps.map(op => op.fromAddr.toString())))
-					const pnSessions = await parsedKeys.get('session', pnAddrStrings)
+					// Bulk fetch PN sessions (chat + status rows) and identity keys
+					const pnBaseAddrs = Array.from(new Set(migrationOps.map(op => op.fromAddr.toString())))
+					const lidBaseAddrs = Array.from(new Set(migrationOps.map(op => op.toAddr.toString())))
+					const pnAddrStrings = pnBaseAddrs.flatMap(addr => [addr, statusSessionId(addr)])
+					const [pnSessions, pnIdentities, lidIdentities] = await Promise.all([
+						parsedKeys.get('session', pnAddrStrings),
+						parsedKeys.get('identity-key', pnBaseAddrs),
+						parsedKeys.get('identity-key', lidBaseAddrs)
+					])
 
-					// Prepare bulk session updates (PN → LID migration + deletion)
+					// Prepare bulk session & identity updates (PN → LID migration + deletion for both scopes)
 					const sessionUpdates: { [key: string]: Uint8Array | null } = {}
+					const identityUpdates: { [key: string]: Uint8Array | null } = {}
 
 					for (const op of migrationOps) {
 						const pnAddrStr = op.fromAddr.toString()
 						const lidAddrStr = op.toAddr.toString()
+						let deviceMigrated = false
 
-						const pnSession = pnSessions[pnAddrStr]
-						if (pnSession) {
-							// Session exists (guaranteed from device discovery)
-							const fromSession = libsignal.SessionRecord.deserialize(pnSession)
-							if (fromSession.haveOpenSession()) {
-								// Queue for bulk update: copy to LID, delete from PN
-								sessionUpdates[lidAddrStr] = fromSession.serialize()
-								sessionUpdates[pnAddrStr] = null
-
-								migratedCount++
+						for (const row of [(rowId: string) => rowId, statusSessionId]) {
+							const srcKey = row(pnAddrStr)
+							const dstKey = row(lidAddrStr)
+							const pnSession = pnSessions[srcKey]
+							if (pnSession) {
+								const fromSession = libsignal.SessionRecord.deserialize(pnSession)
+								if (fromSession.haveOpenSession()) {
+									sessionUpdates[dstKey] = fromSession.serialize()
+									sessionUpdates[srcKey] = null
+									deviceMigrated = true
+								}
 							}
+						}
+
+						if (deviceMigrated) {
+							if (pnIdentities[pnAddrStr] && !lidIdentities[lidAddrStr]) {
+								identityUpdates[lidAddrStr] = pnIdentities[pnAddrStr]
+								identityUpdates[pnAddrStr] = null
+							}
+							migratedCount++
 						}
 					}
 
-					// Single bulk session update for all migrations
+					// Single bulk session + identity update for all migrations
 					if (Object.keys(sessionUpdates).length > 0) {
-						await parsedKeys.set({ session: sessionUpdates })
+						await parsedKeys.set({
+							session: sessionUpdates,
+							...(Object.keys(identityUpdates).length > 0 ? { 'identity-key': identityUpdates } : {})
+						})
 						logger.debug({ migratedSessions: migratedCount }, 'bulk session migration complete')
 
 						// Cache device-level migrations
 						for (const op of migrationOps) {
-							if (sessionUpdates[op.toAddr.toString()]) {
+							if (sessionUpdates[op.toAddr.toString()] || sessionUpdates[statusSessionId(op.toAddr.toString())]) {
 								const deviceKey = `${op.pnUser}.${op.deviceId}`
 								migratedSessionCache.set(deviceKey, true)
 							}
@@ -465,14 +513,31 @@ const jidToSignalSenderKeyName = (group: string, user: string): SenderKeyName =>
 	return new SenderKeyName(group, jidToSignalProtocolAddress(user))
 }
 
-function signalStorage(
-	{ creds, keys }: SignalAuthState,
-	lidMapping: LIDMappingStore
-): SenderKeyStore &
+/** Status publications use their own pairwise ratchet with a peer, stored beside the chat row. */
+const statusSessionId = (id: string) => `${id}_status`
+
+type ExtendedSignalStorage = SenderKeyStore &
 	libsignal.SignalStorage & {
 		loadIdentityKey(id: string): Promise<Uint8Array | undefined>
 		saveIdentity(id: string, identityKey: Uint8Array): Promise<boolean>
-	} {
+		resolveLIDSignalAddress(id: string): Promise<string>
+		loadSessionAt(id: string, scopedStatus: boolean): Promise<libsignal.SessionRecord | null>
+		storeSessionAt(id: string, session: libsignal.SessionRecord, scopedStatus: boolean): Promise<void>
+	}
+
+function scopedSignalStorage(base: ExtendedSignalStorage, scope: 'default' | 'status'): ExtendedSignalStorage {
+	const scopedStatus = scope === 'status'
+	return {
+		...base,
+		loadSession: (id: string) => base.loadSessionAt(id, scopedStatus),
+		storeSession: (id: string, session: libsignal.SessionRecord) => base.storeSessionAt(id, session, scopedStatus)
+	}
+}
+
+function signalStorage(
+	{ creds, keys }: SignalAuthState,
+	lidMapping: LIDMappingStore
+): ExtendedSignalStorage {
 	// Shared function to resolve PN signal address to LID if mapping exists
 	const resolveLIDSignalAddress = async (id: string): Promise<string> => {
 		if (id.includes('.')) {
@@ -494,25 +559,34 @@ function signalStorage(
 		return id
 	}
 
-	return {
-		loadSession: async (id: string) => {
-			try {
-				const wireJid = await resolveLIDSignalAddress(id)
-				const { [wireJid]: sess } = await keys.get('session', [wireJid])
+	const loadSessionAt = async (id: string, scopedStatus: boolean) => {
+		try {
+			const resolved = await resolveLIDSignalAddress(id)
+			const wireJid = scopedStatus ? statusSessionId(resolved) : resolved
+			const { [wireJid]: sess } = await keys.get('session', [wireJid])
 
-				if (sess) {
-					return libsignal.SessionRecord.deserialize(sess)
-				}
-			} catch (e) {
-				return null
+			if (sess) {
+				return libsignal.SessionRecord.deserialize(sess)
 			}
-
+		} catch (e) {
 			return null
-		},
-		storeSession: async (id: string, session: libsignal.SessionRecord) => {
-			const wireJid = await resolveLIDSignalAddress(id)
-			await keys.set({ session: { [wireJid]: session.serialize() } })
-		},
+		}
+
+		return null
+	}
+
+	const storeSessionAt = async (id: string, session: libsignal.SessionRecord, scopedStatus: boolean) => {
+		const resolved = await resolveLIDSignalAddress(id)
+		const wireJid = scopedStatus ? statusSessionId(resolved) : resolved
+		await keys.set({ session: { [wireJid]: session.serialize() } })
+	}
+
+	return {
+		resolveLIDSignalAddress,
+		loadSessionAt,
+		storeSessionAt,
+		loadSession: (id: string) => loadSessionAt(id, false),
+		storeSession: (id: string, session: libsignal.SessionRecord) => storeSessionAt(id, session, false),
 		isTrustedIdentity: () => {
 			return true // TOFU - Trust on First Use (same as WhatsApp Web)
 		},
@@ -529,9 +603,12 @@ function signalStorage(
 				existingKey?.length === identityKey.length && existingKey.every((byte, i) => byte === identityKey[i])
 
 			if (existingKey && !keysMatch) {
-				// Identity changed - clear session and update key
+				// Identity changed - clear BOTH chat and status ratchets and update shared key
 				await keys.set({
-					session: { [wireJid]: null },
+					session: {
+						[wireJid]: null,
+						[statusSessionId(wireJid)]: null
+					},
 					'identity-key': { [wireJid]: identityKey }
 				})
 				return true

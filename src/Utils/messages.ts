@@ -820,7 +820,21 @@ export const generateWAMessageContent = async (
 			message.react.senderTimestampMs = Date.now()
 		}
 
-		m.reactionMessage = WAProto.Message.ReactionMessage.create(message.react)
+		const react =
+			options.jid && isJidStatusBroadcast(options.jid) && message.react.key
+				? {
+						...message.react,
+						key: {
+							...message.react.key,
+							remoteJid: message.react.key.remoteJid || options.jid,
+							...(message.react.key.participant
+								? { participant: jidNormalizedUser(message.react.key.participant) }
+								: {})
+						}
+					}
+				: message.react
+
+		m.reactionMessage = WAProto.Message.ReactionMessage.create(react)
 	} else if (hasNonNullishProperty(message, 'delete')) {
 		m.protocolMessage = {
 			key: message.delete,
@@ -1730,22 +1744,13 @@ export function getAggregateResponsesInEventMessage(
 /** Given a list of message keys, aggregates them by chat & sender. Useful for sending read receipts in bulk */
 export const aggregateMessageKeysNotFromMe = (keys: WAMessageKey[]) => {
 	const keyMap: { [id: string]: { jid: string; participant: string | undefined; messageIds: string[] } } = {}
-	for (const { remoteJid, id, participant, participantAlt, remoteJidAlt, fromMe } of keys) {
+	for (const { remoteJid, id, participant, fromMe } of keys) {
 		if (!fromMe) {
-			let resolvedParticipant = participant
-			if (remoteJid === 'status@broadcast') {
-				const altPn =
-					(participantAlt && participantAlt.endsWith('@s.whatsapp.net') ? participantAlt : undefined) ||
-					(remoteJidAlt && remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : undefined)
-				if (altPn && (!resolvedParticipant || resolvedParticipant.endsWith('@lid'))) {
-					resolvedParticipant = altPn
-				}
-			}
-			const uqKey = `${remoteJid}:${resolvedParticipant || ''}`
+			const uqKey = `${remoteJid}:${participant || ''}`
 			if (!keyMap[uqKey]) {
 				keyMap[uqKey] = {
 					jid: remoteJid!,
-					participant: resolvedParticipant!,
+					participant: participant!,
 					messageIds: []
 				}
 			}

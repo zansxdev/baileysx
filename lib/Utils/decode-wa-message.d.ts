@@ -6,6 +6,14 @@ export declare const getDecryptionJid: (sender: string, repository: SignalReposi
 export declare const NO_MESSAGE_FOUND_ERROR_TEXT = "Message absent from node";
 export declare const MISSING_KEYS_ERROR_TEXT = "Key used already or never filled";
 export declare const ACCOUNT_RESTRICTED_TEXT = "Your account has been restricted";
+export declare const UNSUPPORTED_STATUS_SESSION_ERROR_TEXT = "Signal repository does not support status sessions";
+/** A group status requires explicit scope metadata even in forced mode. */
+export declare function getStatusSessionScope(stanza: BinaryNode, mode?: 0 | 1 | 2 | 3): 'status' | undefined;
+/**
+ * True when the stanza itself marks a group status: a `<status>` stanza from a group
+ * or `<meta is_group_status="true">`. Used to pick the `status` delivery receipt class.
+ */
+export declare const isGroupStatusStanza: (node: BinaryNode) => boolean;
 export declare const DECRYPTION_RETRY_CONFIG: {
     maxRetries: number;
     baseDelayMs: number;
@@ -57,7 +65,7 @@ export declare function decodeMessageNode(stanza: BinaryNode, meId: string, meLi
     author: string;
     sender: string;
 };
-export declare const decryptMessageNode: (stanza: BinaryNode, meId: string, meLid: string, repository: SignalRepositoryWithLIDStore, logger: ILogger) => {
+export declare const decryptMessageNode: (stanza: BinaryNode, meId: string, meLid: string, repository: SignalRepositoryWithLIDStore, logger: ILogger, statusSessionMode?: 0 | 1 | 2 | 3) => {
     fullMessage: WAMessage;
     category: string | undefined;
     author: string;

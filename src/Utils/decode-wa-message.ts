@@ -5,6 +5,7 @@ import type { SignalRepositoryWithLIDStore } from '../Types/Signal'
 import {
 	areJidsSameUser,
 	type BinaryNode,
+	getBinaryNodeChild,
 	isHostedLidUser,
 	isHostedPnUser,
 	isJidBroadcast,
@@ -52,6 +53,35 @@ const storeMappingFromEnvelope = async (
 export const NO_MESSAGE_FOUND_ERROR_TEXT = 'Message absent from node'
 export const MISSING_KEYS_ERROR_TEXT = 'Key used already or never filled'
 export const ACCOUNT_RESTRICTED_TEXT = 'Your account has been restricted'
+export const UNSUPPORTED_STATUS_SESSION_ERROR_TEXT = 'Signal repository does not support status sessions'
+
+function assertStatusSessionSupport(repository: SignalRepositoryWithLIDStore, scope: 'status' | undefined) {
+	if (scope && !repository.supportsStatusSessions) {
+		throw new Error(UNSUPPORTED_STATUS_SESSION_ERROR_TEXT)
+	}
+}
+
+/** A group status requires explicit scope metadata even in forced mode. */
+export function getStatusSessionScope(stanza: BinaryNode, mode: 0 | 1 | 2 | 3 = 1): 'status' | undefined {
+	const from = stanza.attrs.from
+	if (!from) return undefined
+	const scope = getBinaryNodeChild(stanza, 'meta')?.attrs.session_scope
+	const statusContext =
+		isJidStatusBroadcast(from) || (stanza.tag === 'status' && isJidGroup(from) && scope === 'status')
+	return statusContext && (mode === 3 || (mode !== 0 && scope === 'status')) ? 'status' : undefined
+}
+
+/**
+ * True when the stanza itself marks a group status: a `<status>` stanza from a group
+ * or `<meta is_group_status="true">`. Used to pick the `status` delivery receipt class.
+ */
+export const isGroupStatusStanza = (node: BinaryNode) => {
+	if (!isJidGroup(node.attrs.from)) {
+		return false
+	}
+
+	return node.tag === 'status' || getBinaryNodeChild(node, 'meta')?.attrs.is_group_status === 'true'
+}
 
 // Retry configuration for failed decryption
 export const DECRYPTION_RETRY_CONFIG = {
@@ -238,7 +268,7 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 	const pushname = stanza?.attrs?.notify
 
 	const isPeerRecipientChat = Boolean(recipient && chatId === recipient)
-	const rawRemoteJidAlt = !isJidGroup(chatId)
+	const rawRemoteJidAlt = !isJidGroup(chatId) && !isJidBroadcast(chatId)
 		? (isPeerRecipientChat ? addressingContext.recipientAlt : addressingContext.senderAlt)
 		: undefined
 	const remoteJidAlt =
@@ -270,6 +300,15 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		category: stanza.attrs.category,
 		messageTimestamp: +stanza.attrs.t!,
 		pushName: pushname,
+		statusKind: isJidStatusBroadcast(from)
+			? 'personal'
+			: stanza.tag === 'status'
+				? isJidGroup(from)
+					? 'group'
+					: isJidNewsletter(from)
+						? 'channel'
+						: undefined
+				: undefined,
 		broadcast: isJidBroadcast(from)
 	}
 
@@ -289,7 +328,8 @@ export const decryptMessageNode = (
 	meId: string,
 	meLid: string,
 	repository: SignalRepositoryWithLIDStore,
-	logger: ILogger
+	logger: ILogger,
+	statusSessionMode: 0 | 1 | 2 | 3 = 1
 ) => {
 	const { fullMessage, author, sender } = decodeMessageNode(stanza, meId, meLid)
 	return {
@@ -348,13 +388,17 @@ export const decryptMessageNode = (
 								})
 								break
 							case 'pkmsg':
-							case 'msg':
+							case 'msg': {
+								const sessionScope = getStatusSessionScope(stanza, statusSessionMode)
+								assertStatusSessionSupport(repository, sessionScope)
 								msgBuffer = await repository.decryptMessage({
 									jid: decryptionJid,
 									type: e2eType,
-									ciphertext: content
+									ciphertext: content,
+									sessionScope
 								})
 								break
+							}
 							case 'plaintext':
 								msgBuffer = content
 								break
@@ -366,6 +410,9 @@ export const decryptMessageNode = (
 							e2eType !== 'plaintext' ? unpadRandomMax16(msgBuffer) : msgBuffer
 						)
 						msg = msg.deviceSentMessage?.message || msg
+						if (msg.groupStatusMessageV2?.message && isJidGroup(fullMessage.key.remoteJid ?? undefined)) {
+							fullMessage.statusKind = 'group'
+						}
 						if (msg.senderKeyDistributionMessage) {
 							//eslint-disable-next-line max-depth
 							try {
@@ -395,8 +442,10 @@ export const decryptMessageNode = (
 
 						logger.error(errorContext, 'failed to decrypt message')
 
+						const errorMessage = err?.message ? err.message.toString() : String(err)
 						fullMessage.messageStubType = proto.WebMessageInfo.StubType.CIPHERTEXT
-						fullMessage.messageStubParameters = [err.message.toString()]
+						fullMessage.messageStubParameters = [errorMessage]
+						if (errorMessage === UNSUPPORTED_STATUS_SESSION_ERROR_TEXT) return
 					}
 				}
 			}

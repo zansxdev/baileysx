@@ -184,6 +184,12 @@ export type SocketConfig = {
 	/** cached group metadata, use to prevent redundant requests to WA & speed up msg sending */
 	cachedGroupMetadata: (jid: string) => Promise<GroupMetadata | undefined>
 
+	/**
+	 * Status-session scoping mode (matches WA Web):
+	 * 0 = disabled, 1 = follow `<meta session_scope="status">` (default), 2 = same as 1, 3 = force status scope on personal statuses
+	 */
+	getStatusSessionMode?: () => 0 | 1 | 2 | 3
+
 	makeSignalRepository: (
 		auth: SignalAuthState,
 		logger: ILogger,

@@ -253,7 +253,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		jid: string,
 		participant: string | undefined,
 		messageIds: string[],
-		type: MessageReceiptType
+		type: MessageReceiptType,
+		/** `class` attribute; WA Web sends `status` on delivery receipts for statuses (WAWebDeliveryReceiptClassUtils) */
+		receiptClass?: 'status'
 	) => {
 		if (isJidGroup(jid) && participant) {
 			const mappedParticipant = getLidForPn(participant)
@@ -262,12 +264,6 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			}
 			participant = jidToLid(participant)
 		} else if (isJidStatusBroadcast(jid) && participant) {
-			if (isLidUser(participant) || isHostedLidUser(participant)) {
-				const mappedPn = await resolveLidToPn(participant)
-				if (mappedPn) {
-					participant = mappedPn
-				}
-			}
 			participant = jidNormalizedUser(participant)
 		}
 
@@ -298,6 +294,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 		if (type) {
 			node.attrs.type = type
+		}
+
+		if (receiptClass) {
+			node.attrs.class = receiptClass
 		}
 
 		const remainingMessageIds = messageIds.slice(1)
@@ -818,6 +818,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		const isLid = server === 'lid'
 		const isNewsletter = server === 'newsletter'
 		const isGroupOrStatus = isGroup || isStatus
+		const statusReactionKey = isStatus
+			? (normMsg?.reactionMessage?.key ?? normMsg?.encReactionMessage?.targetMessageKey ?? undefined)
+			: undefined
+		const isStatusReaction = isStatus && Boolean(normMsg?.reactionMessage || normMsg?.encReactionMessage)
 		const finalJid = jid
 
 		msgId = msgId || generateMessageIDV2(meId)
@@ -902,6 +906,85 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 			let groupSenderKeyMap: Record<string, boolean> | undefined
 			if (isGroupOrStatus && !isRetryResend) {
+				if (isStatusReaction) {
+					// WAWebSendStatusReactionAction + WAWebEncryptAndSendStatusMsg.encryptAndSendStatusDirectMsg:
+					// status reactions/likes fan out pairwise (GROUP_DIRECT) to the status poster and our own
+					// other devices with an empty skmsg <enc>, never via sender-key broadcast.
+					const meForStatus = jidNormalizedUser(meLid || meId)
+					const rawTargets: string[] = []
+					if (statusReactionKey?.participant) {
+						rawTargets.push(statusReactionKey.participant)
+					} else if (statusReactionKey?.fromMe) {
+						rawTargets.push(meForStatus)
+					} else if (statusJidList?.length) {
+						rawTargets.push(...statusJidList)
+					}
+
+					if (!rawTargets.length) {
+						throw new Boom('Status reaction requires the status participant in key.participant or statusJidList', {
+							statusCode: 400
+						})
+					}
+
+					// WAWebLidStatusMigrationUtils.matWidConvert: resolve PN targets to LID when mapped, else keep PN
+					const resolvedTargets = await Promise.all(
+						rawTargets.map(async target => {
+							const normalized = jidNormalizedUser(target)
+							if (isOwnDevice(normalized)) {
+								return meForStatus
+							}
+
+							if (isPnUser(normalized)) {
+								const lid = await getLIDForPN(normalized).catch(() => null)
+								if (lid) {
+									return jidNormalizedUser(lid)
+								}
+							}
+
+							return normalized
+						})
+					)
+					const targetUsers = [...new Set([...resolvedTargets, meForStatus])]
+					const statusDevices = await getUSyncDevices(targetUsers, !!useUserDevicesCache, false)
+					const meRecipients: string[] = []
+					const otherRecipients: string[] = []
+					const seenDevices = new Set<string>()
+					for (const device of statusDevices) {
+						const deviceJid = device.jid
+						if (
+							seenDevices.has(deviceJid) ||
+							deviceJid === meId ||
+							(meLid && deviceJid === meLid) ||
+							isJidBot(deviceJid) ||
+							isHostedLidUser(deviceJid) ||
+							isHostedPnUser(deviceJid) ||
+							device.device === 99
+						) {
+							continue
+						}
+
+						seenDevices.add(deviceJid)
+						if (isOwnDevice(deviceJid)) {
+							meRecipients.push(deviceJid)
+						} else {
+							otherRecipients.push(deviceJid)
+						}
+					}
+
+					await assertSessions([...meRecipients, ...otherRecipients])
+					const [meResult, otherResult] = await Promise.all([
+						createParticipantNodes(meRecipients, meMsg, extraAttrs),
+						createParticipantNodes(otherRecipients, message, extraAttrs)
+					])
+					participants.push(...meResult.nodes, ...otherResult.nodes)
+					shouldIncludeDeviceIdentity =
+						shouldIncludeDeviceIdentity ||
+						meResult.shouldIncludeDeviceIdentity ||
+						otherResult.shouldIncludeDeviceIdentity
+					reportingMessage = undefined
+					// WAWebSendMsgCreateFanoutStanza / WAWebStatusPublishRequestArgs: empty skmsg <enc>
+					binaryNodeContent.push({ tag: 'enc', attrs: { v: '2', type: 'skmsg' } })
+				} else {
 				const [groupData, senderKeyMapResult] = await Promise.all([
 					(async () => {
 						let groupData = useCachedGroupMetadata && cachedGroupMetadata ? await cachedGroupMetadata(jid) : undefined // todo: should we rely on the cache specially if the cache is outdated and the metadata has new fields?
@@ -948,21 +1031,6 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					const rawStatusCandidates: string[] = []
 					if (Array.isArray(statusJidList)) {
 						rawStatusCandidates.push(...statusJidList)
-					}
-					const reactKey = (message?.reactionMessage?.key || normMsg?.reactionMessage?.key) as any
-					if (reactKey) {
-						if (reactKey.participantAlt) rawStatusCandidates.push(reactKey.participantAlt)
-						if (reactKey.remoteJidAlt) rawStatusCandidates.push(reactKey.remoteJidAlt)
-						if (reactKey.participant) rawStatusCandidates.push(reactKey.participant)
-						if (reactKey.participant && (isLidUser(reactKey.participant) || isHostedLidUser(reactKey.participant))) {
-							const altPn =
-								(reactKey.participantAlt && isPnUser(reactKey.participantAlt) ? jidNormalizedUser(reactKey.participantAlt) : undefined) ||
-								(reactKey.remoteJidAlt && isPnUser(reactKey.remoteJidAlt) ? jidNormalizedUser(reactKey.remoteJidAlt) : undefined) ||
-								(await resolveLidToPn(reactKey.participant))
-							if (altPn) {
-								reactKey.participant = altPn
-							}
-						}
 					}
 
 					const seenUsers = new Set<string>()
@@ -1102,6 +1170,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					attrs: { v: '2', type: 'skmsg', ...extraAttrs },
 					content: ciphertext
 				})
+				}
 			} else {
 				// ADDRESSING CONSISTENCY: Match own identity to conversation context
 				// TODO: investigate if this is true
@@ -1208,7 +1277,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				const isMe = isOwnDevice(participant!.jid)
 
 				let messageToSend = message
-				if (isGroupOrStatus) {
+				if (isGroupOrStatus && !isStatusReaction) {
 					let groupSenderIdentity: string | undefined
 					if (!isStatus && meLid && (await signalRepository.hasSenderKey({ group: destinationJid, meId: meLid }))) {
 						groupSenderIdentity = meLid
@@ -1358,7 +1427,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			// ensure the message is only sent to that person
 			// if a retry receipt is sent to everyone -- it'll fail decryption for everyone else who received the msg
 			if (participant) {
-				if (isJidGroup(destinationJid)) {
+				if (isJidGroup(destinationJid) || isStatusReaction) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
 				} else if (isOwnDevice(participant.jid)) {
@@ -1442,6 +1511,17 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 			if (additionalNodes && additionalNodes.length > 0) {
 				;(stanza.content as BinaryNode[]).push(...additionalNodes)
+			}
+
+			// WAWebSendMsgMetaNode / WAWebStatusPublishRequestArgs: status reactions carry <meta content_type="add_on">
+			if (isStatusReaction) {
+				const content = stanza.content as BinaryNode[]
+				const meta = content.find(node => node.tag === 'meta')
+				if (meta) {
+					meta.attrs.content_type = 'add_on'
+				} else {
+					content.push({ tag: 'meta', attrs: { content_type: 'add_on' } })
+				}
 			}
 
 			logger.debug({ msgId }, `sending message to ${participants.length} devices`)
