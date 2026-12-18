@@ -1730,13 +1730,22 @@ export function getAggregateResponsesInEventMessage(
 /** Given a list of message keys, aggregates them by chat & sender. Useful for sending read receipts in bulk */
 export const aggregateMessageKeysNotFromMe = (keys: WAMessageKey[]) => {
 	const keyMap: { [id: string]: { jid: string; participant: string | undefined; messageIds: string[] } } = {}
-	for (const { remoteJid, id, participant, fromMe } of keys) {
+	for (const { remoteJid, id, participant, participantAlt, remoteJidAlt, fromMe } of keys) {
 		if (!fromMe) {
-			const uqKey = `${remoteJid}:${participant || ''}`
+			let resolvedParticipant = participant
+			if (remoteJid === 'status@broadcast') {
+				const altPn =
+					(participantAlt && participantAlt.endsWith('@s.whatsapp.net') ? participantAlt : undefined) ||
+					(remoteJidAlt && remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : undefined)
+				if (altPn && (!resolvedParticipant || resolvedParticipant.endsWith('@lid'))) {
+					resolvedParticipant = altPn
+				}
+			}
+			const uqKey = `${remoteJid}:${resolvedParticipant || ''}`
 			if (!keyMap[uqKey]) {
 				keyMap[uqKey] = {
 					jid: remoteJid!,
-					participant: participant!,
+					participant: resolvedParticipant!,
 					messageIds: []
 				}
 			}

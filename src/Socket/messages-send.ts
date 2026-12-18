@@ -70,8 +70,11 @@ import {
 	isHostedLidUser,
 	isHostedPnUser,
 	isJidBot,
+	isJidBroadcast,
 	isJidGroup,
 	isJidMetaAI,
+	isJidNewsletter,
+	isJidStatusBroadcast,
 	isLidUser,
 	isPnUser,
 	jidDecode,
@@ -162,6 +165,22 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	} = sock
 
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
+	const resolveLidToPn = async (rawJid: string): Promise<string | undefined> => {
+		if (!rawJid || (!isLidUser(rawJid) && !isHostedLidUser(rawJid))) {
+			return undefined
+		}
+		const cached = getPnForLid(rawJid)
+		if (cached && isPnUser(cached)) {
+			return jidNormalizedUser(cached)
+		}
+		const stored = await signalRepository.lidMapping.getPNForLID(rawJid).catch(() => undefined)
+		if (stored && isPnUser(stored)) {
+			const normalized = jidNormalizedUser(stored)
+			storeLidPnMapping(rawJid, normalized)
+			return normalized
+		}
+		return undefined
+	}
 
 	/**
 	 * Set of tctoken storage JIDs with a fire-and-forget `issuePrivacyTokens` IQ in flight.
@@ -242,6 +261,14 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				participant = mappedParticipant
 			}
 			participant = jidToLid(participant)
+		} else if (isJidStatusBroadcast(jid) && participant) {
+			if (isLidUser(participant) || isHostedLidUser(participant)) {
+				const mappedPn = await resolveLidToPn(participant)
+				if (mappedPn) {
+					participant = mappedPn
+				}
+			}
+			participant = jidNormalizedUser(participant)
 		}
 
 		if (!messageIds || messageIds.length === 0) {
@@ -301,9 +328,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 	/** Bulk read messages. Keys can be from different chats & participants */
 	const readMessages = async (keys: WAMessageKey[]) => {
-		const privacySettings = await fetchPrivacySettings()
+		const privacySettings = await fetchPrivacySettings().catch(() => ({ readreceipts: 'all' }))
 		// based on privacy settings, we have to change the read type
-		const readType = privacySettings.readreceipts === 'all' ? 'read' : 'read-self'
+		const readType = privacySettings?.readreceipts === 'all' ? 'read' : 'read-self'
 		await sendReceipts(keys, readType)
 	}
 
@@ -736,7 +763,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		if (isPriv && !isAiEnabled && message?.messageContextInfo?.supportPayload) {
 			delete message.messageContextInfo.supportPayload
 		}
-		const canSendBotNode = !isPriv || isJidBot(jid) || isJidMetaAI(jid)
+		const isBroadcastOrNewsletter = isJidBroadcast(jid) || isJidNewsletter(jid)
+		const canSendBotNode = !isBroadcastOrNewsletter && (!isPriv || isJidBot(jid) || isJidMetaAI(jid))
 		const isAiPayload = isAiEnabled && !!message?.messageContextInfo?.supportPayload?.includes('"is_ai_message":true')
 		if (isAiEnabled && canSendBotNode && (ai || isAiPayload)) {
 			additionalNodes = additionalNodes ? [...additionalNodes] : []
@@ -916,11 +944,40 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					}
 				}
 
-				if (isStatus && statusJidList) {
+				if (isStatus) {
+					const rawStatusCandidates: string[] = []
+					if (Array.isArray(statusJidList)) {
+						rawStatusCandidates.push(...statusJidList)
+					}
+					const reactKey = (message?.reactionMessage?.key || normMsg?.reactionMessage?.key) as any
+					if (reactKey) {
+						if (reactKey.participantAlt) rawStatusCandidates.push(reactKey.participantAlt)
+						if (reactKey.remoteJidAlt) rawStatusCandidates.push(reactKey.remoteJidAlt)
+						if (reactKey.participant) rawStatusCandidates.push(reactKey.participant)
+						if (reactKey.participant && (isLidUser(reactKey.participant) || isHostedLidUser(reactKey.participant))) {
+							const altPn =
+								(reactKey.participantAlt && isPnUser(reactKey.participantAlt) ? jidNormalizedUser(reactKey.participantAlt) : undefined) ||
+								(reactKey.remoteJidAlt && isPnUser(reactKey.remoteJidAlt) ? jidNormalizedUser(reactKey.remoteJidAlt) : undefined) ||
+								(await resolveLidToPn(reactKey.participant))
+							if (altPn) {
+								reactKey.participant = altPn
+							}
+						}
+					}
+
 					const seenUsers = new Set<string>()
-					for (const rawJid of statusJidList) {
-						if (!rawJid || typeof rawJid !== 'string') continue
-						const decoded = jidDecode(rawJid)
+					for (const rawEntry of rawStatusCandidates) {
+						if (!rawEntry || typeof rawEntry !== 'string') continue
+						let candidateJid = rawEntry
+						const initialDecoded = jidDecode(candidateJid)
+						if (!initialDecoded || !initialDecoded.user) continue
+						if (meLidUser && initialDecoded.user === meLidUser) continue
+						if (isLidUser(candidateJid) || isHostedLidUser(candidateJid)) {
+							const mappedPn = await resolveLidToPn(candidateJid)
+							if (!mappedPn) continue
+							candidateJid = mappedPn
+						}
+						const decoded = jidDecode(candidateJid)
 						if (!decoded || !decoded.user) continue
 						// Status broadcast participants MUST be PN users (@s.whatsapp.net)
 						if (decoded.server !== 's.whatsapp.net') continue
@@ -930,7 +987,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						if (decoded.user.length >= 14 && !decoded.user.startsWith('62')) continue
 						if (!/^\d{7,15}$/.test(decoded.user)) continue
 
-						const normalized = jidNormalizedUser(rawJid)
+						const normalized = jidNormalizedUser(candidateJid)
 						if (!seenUsers.has(normalized)) {
 							seenUsers.add(normalized)
 							participantsList.push(normalized)
@@ -2188,7 +2245,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					fullMsg.message?.viewOnceMessageV2?.message?.interactiveMessage ||
 					(fullMsg.message as any)?.viewOnceMessageV2Extension?.message?.interactiveMessage
 				)
-				const canSendBotNode = !isPrivChat || isJidBot(jid) || isJidMetaAI(jid)
+				const isBroadcastOrNewsletterSend = isJidBroadcast(jid) || isJidNewsletter(jid)
+				const canSendBotNode = !isBroadcastOrNewsletterSend && (!isPrivChat || isJidBot(jid) || isJidMetaAI(jid))
 				const shouldAddAi =
 					!isInteractive &&
 					(isExplicitAi !== undefined
